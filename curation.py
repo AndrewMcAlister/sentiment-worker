@@ -211,6 +211,10 @@ class Reading:
     as_of: str = ""
     attempts: int = 0
     failures: Tuple[Tuple[str, str], ...] = ()
+    #: ``llama_local`` for the local server, ``deepseek_cloud`` for the fallback.
+    #: Written to ``scores[local].basis`` so a reader can tell which engine read
+    #: the file without parsing the reason.
+    basis: str = "llama_local"
 
     @property
     def scored(self) -> int:
@@ -340,6 +344,31 @@ def _balance(mean: float) -> str:
     return "The balance is clearly bullish"
 
 
+def cloud_first_line(model: str, *, handed: bool = True) -> str:
+    """The sentence a cloud reason opens with.
+
+    Kept separate from :func:`reason_text` so the same warning heads a reading
+    and a no-view explanation, and so a reader of the file cannot mistake the
+    fallback for the local model.
+
+    *handed* is false when there was nothing to send - an empty file, or every
+    article trimmed away.  The sentence then says only that the fallback was
+    selected, because claiming the file was handed over would be false.
+    """
+    if not handed:
+        return (
+            f"Cloud fallback: the local llama.cpp server was not answering, so "
+            f"{model} at DeepSeek's API was selected as the fallback for this "
+            f"file (basis deepseek_cloud)."
+        )
+    return (
+        f"Cloud fallback: the local llama.cpp server was not answering, so this "
+        f"file was handed whole to {model} at DeepSeek's API (basis "
+        f"deepseek_cloud); it is a stand-in for the local reading, not a blend of "
+        f"the two."
+    )
+
+
 def reason_text(
     *,
     symbol: str,
@@ -348,11 +377,15 @@ def reason_text(
     scored: Sequence[Tuple[dict, dict]],
     failures: Sequence[Tuple[str, str]] = (),
     kept: int = 0,
+    first_line: str = "",
 ) -> str:
-    """A paragraph a reader can check clause by clause against the evidence."""
+    """A paragraph a reader can check clause by clause against the evidence.
+
+    *first_line*, when given, opens the paragraph (the cloud fallback's warning).
+    """
     if not scored:
         return (
-            f"No article about {company} ({symbol}) could be read, so no local "
+            f"No article about {company} ({symbol}) could be read, so no "
             f"reading was formed."
         )
 
@@ -364,12 +397,13 @@ def reason_text(
     positives = sum(1 for value in values if value > 6.0)
     neutrals = len(values) - negatives - positives
 
-    parts = [
+    parts = [first_line] if first_line else []
+    parts.append(
         f"{model} read {len(values)} of the {kept} articles kept for {company} "
         f"({symbol}); their mean is {mean:.1f}/10, from {min(values):.1f} to "
         f"{max(values):.1f}. {negatives} read negative, {neutrals} neutral and "
         f"{positives} positive."
-    ]
+    )
     parts.append(
         f"The weakest is {_short(weakest[0].get('title'), 90)!r} "
         f"({weakest[0].get('published')}, {_short(weakest[0].get('site'), 40)}) at "
@@ -406,7 +440,7 @@ def no_view_reason(*, symbol: str, company: str, trim: Trim) -> str:
         f"Nothing survived the trim: of {trim.total} articles, {len(trim.old)} were "
         f"older than {config.MAX_ARTICLE_AGE_MONTHS} months, {len(trim.undated)} "
         f"were undated and {len(trim.irrelevant)} were not clearly about "
-        f"{company} ({symbol}). No local reading was formed."
+        f"{company} ({symbol}). No reading was formed."
     )
 
 
@@ -479,12 +513,40 @@ def note_lines(
             f"{len(reading.failures)} article(s) returned no usable reading: {titled}. "
             f"The reading covers the {scored} that did."
         )
-    lines.append(
-        "The local reading is the mean of the per-article 1-10 readings produced by "
-        "the local model at 127.0.0.1:8080 (each article's -1..+1 verdict mapped "
-        "onto 1-10). The production reading in sentiment_score and "
-        "scores[production] was not touched."
-    )
+    if reading.basis == "deepseek_cloud":
+        if reading.score is None:
+            lines.append(
+                f"The DeepSeek fallback was selected because the local llama.cpp "
+                f"server was not answering, but no reading was formed (basis "
+                f"deepseek_cloud)."
+            )
+        else:
+            lines.append(
+                f"This is a fallback reading: the local llama.cpp server was not "
+                f"answering, so {reading.model} at DeepSeek's cloud API was given "
+                f"the whole file (basis deepseek_cloud). It is not the local "
+                f"model's reading."
+            )
+        source = "The cloud reading"
+    else:
+        source = "The local reading"
+    if reading.score is None:
+        lines.append(
+            "No mean is recorded because no article could be read. The production "
+            "reading in sentiment_score and scores[production] was not touched."
+        )
+    else:
+        lines.append(
+            f"{source} is the mean of the per-article 1-10 readings produced by "
+            + (
+                f"{reading.model} (each article's -1..+1 verdict mapped onto 1-10). "
+                if reading.basis == "deepseek_cloud"
+                else "the local model at 127.0.0.1:8080 (each article's -1..+1 verdict "
+                "mapped onto 1-10). "
+            )
+            + "The production reading in sentiment_score and scores[production] was "
+            "not touched."
+        )
     lines.append(
         "generated_local and generated_utc were re-stamped by this curation pass; "
         "the articles are the ones the search already returned, not a new search."
@@ -521,13 +583,17 @@ def apply_reading(
         raise ValueError("the payload has no scores[] entry with role 'local'")
     production = production_score(updated)
 
-    entry["label"] = f"Local — {reading.model}"
+    entry["label"] = (
+        f"Local (cloud fallback) — {reading.model}"
+        if reading.basis == "deepseek_cloud"
+        else f"Local — {reading.model}"
+    )
     entry["score"] = reading.score
     entry["scale"] = "1-10"
     entry["status"] = reading.status
     # Provenance is data, not a backend switch: files curated before the llama.cpp
     # swap still say "strata_local", and nothing in McTrader compares this value.
-    entry["basis"] = "llama_local"
+    entry["basis"] = reading.basis
     entry["as_of"] = reading.as_of
     entry["reason"] = reading.reason
     entry["evidence"] = list(reading.evidence)

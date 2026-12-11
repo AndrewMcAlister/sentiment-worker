@@ -19,10 +19,13 @@ own instance lock keeps two passes from overlapping either way.
 Why ctypes and not pywin32: this machine has no pywin32, and the SCM calls needed here are a
 small, fixed set, so they are declared directly and nothing extra is installed.
 
-What it does about llama-server: nothing special, and that is deliberate.
-``sentiment_worker.run`` checks the model server before it scores, logs
-``llama_unavailable`` and leaves the files marked, so a server that stops and starts under
-the service simply costs passes, not files.
+What it does about llama-server: it probes it before every pass.  When the local
+server is answering, passes run as usual.  When it is not, the supervisor asks
+whether the DeepSeek fallback is configured: if it is, ``sentiment_worker.run``
+still runs and scores the queue on the cloud; if it is not, the supervisor waits
+and re-checks the local server and the fallback every 30 s, so a server that
+stops and starts under the service costs passes, not files.  A stop request is
+still honoured between passes in every mode.
 
 The service is DEMAND_START and declares NO dependency on llama-server.  It waits on its own
 for the model to answer (see above), so the two are independent in both directions: the model
@@ -46,13 +49,13 @@ from pathlib import Path
 SERVICE_NAME = "SentimentWorker"
 DISPLAY_NAME = "Sentiment Curation Worker"
 DESCRIPTION = ("Scores the marked sentiment files in D:\\temp\\McTrader\\Sentiment with the "
-               "loaded local llama.cpp model, one pass every few minutes.")
+               "loaded local llama.cpp model, falling back to DeepSeek when it is not answering.")
 DEPENDENCY = ""                  # none: llama-server is stopped and restarted independently
 DEFAULT_INTERVAL = 300.0
-#: While llama-server is away there is nothing to do but wait: no pass is attempted (a pass
-#: could only log that the model is missing), and the service checks back on this slower
-#: cadence rather than the working interval.  One line is written when it goes away and one
-#: when it comes back - not one per check.
+#: While neither engine is usable there is nothing to do but wait: no pass is attempted (a
+#: pass could only log that both are away), and the service checks back on this slower
+#: cadence rather than the working interval.  One line is written when a mode changes - not
+#: one per check.
 LLAMA_QUEUE_POLL_S = 30.0
 #: How often a pass checks whether it may stop, while it waits for its next look.
 LLAMA_IDLE_POLL_S = 15.0
@@ -404,6 +407,35 @@ class Supervisor:
         except Exception as exc:                          # noqa: BLE001 - an unanswered probe is "down"
             return False, f"{exc.__class__.__name__}: {exc}"
 
+    def _cloud_up(self):
+        """(can the DeepSeek fallback take a pass, detail) - never raises.
+
+        Readiness is configuration, not a network call: a key plus a model name
+        is enough to let ``sentiment_worker.run`` decide and do its own
+        per-request error handling.
+        """
+        try:
+            import deepseek_client                          # noqa: PLC0415 - imported with the worker
+            ready, detail = deepseek_client.readiness()
+            return bool(ready), str(detail)
+        except Exception as exc:                          # noqa: BLE001 - an unreadable config is "no fallback"
+            return False, f"{exc.__class__.__name__}: {exc}"
+
+    def _mode(self, worker):
+        """``(mode, local_detail, cloud_detail)`` for the next pass.
+
+        ``mode`` is ``local``, ``cloud`` or ``none``.  ``none`` is the only mode
+        that waits without running: both engines are unavailable, so a pass
+        could only log that and leave the files marked.
+        """
+        up, detail = self._llama_up(worker)
+        if up:
+            return "local", detail, ""
+        ready, cloud_detail = self._cloud_up()
+        if ready:
+            return "cloud", detail, cloud_detail
+        return "none", detail, cloud_detail
+
     def run(self) -> None:
         os.chdir(ROOT)
         try:
@@ -413,22 +445,29 @@ class Supervisor:
             return
         log(f"service starting: interval={int(self.interval)}s root={ROOT} python={sys.executable}")
         previous = None
-        llama_away = False
+        mode = None
         while not self.stop_event.is_set():
-            up, detail = self._llama_up(worker)
-            if not up:
-                if not llama_away:
-                    # The queue is looked at far more often than the model is probed: a file
-                    # that landed while llama-server was away used to wait for the next 300 s
-                    # check, which looked exactly like the worker never noticing it.
-                    log(f"llama-server is not answering ({detail}); checking the queue every {int(LLAMA_QUEUE_POLL_S)}s")
-                    llama_away = True
+            current, local_detail, cloud_detail = self._mode(worker)
+            if current != mode:
+                if current == "cloud":
+                    # The fallback is the reason a pass runs at all: say so once,
+                    # and give the operator the local error it is standing in for.
+                    log(f"llama-server is not answering ({local_detail}); "
+                        f"using the DeepSeek fallback ({cloud_detail})")
+                elif current == "none":
+                    # The engines are re-checked far more often than a pass would run: a
+                    # file that landed while both were away is picked up as soon as one
+                    # returns, rather than on the next 300 s pass.
+                    log(f"llama-server is not answering ({local_detail}) and no DeepSeek "
+                        f"fallback is ready ({cloud_detail}); waiting for one of them and "
+                        f"re-checking every {int(LLAMA_QUEUE_POLL_S)}s")
+                elif mode is not None:
+                    log("llama-server is answering again; resuming local passes")
+                mode = current
+            if current == "none":
                 if self.stop_event.wait(LLAMA_QUEUE_POLL_S):
                     break
                 continue
-            if llama_away:
-                log("llama-server is answering again; resuming passes")
-                llama_away = False
             started = time.monotonic()
             try:
                 # stop_event is handed in so a stop lands between files instead of after the

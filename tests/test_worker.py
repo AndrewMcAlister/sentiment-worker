@@ -21,6 +21,7 @@ import pytest
 
 import config
 import curation
+import deepseek_client
 import relevance
 import service
 import sentiment_worker
@@ -103,6 +104,10 @@ def sandbox(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "LOG_DIR", logs)
     monkeypatch.setattr(config, "LOCK_PATH", state / "worker.lock")
     monkeypatch.setattr(config, "FAILURES_PATH", state / "failures.json")
+    # The cloud fallback is off unless a test turns it on: the sandbox key file
+    # does not exist, and an operator's machine-wide key must not leak in.
+    monkeypatch.setattr(config, "DEEPSEEK_API_KEY", "")
+    monkeypatch.setattr(config, "DEEPSEEK_KEY_FILE", state / "deepseek.key")
     monkeypatch.setattr(store, "now_utc", lambda: NOW)
     monkeypatch.setattr(sentiment_worker, "mctrader_is_up", lambda timeout=None: True)
     return SimpleNamespace(data=data, state=state, logs=logs)
@@ -122,6 +127,40 @@ def fake_model(score_for=lambda title: 5.0, model: str = "test-model"):
         }
 
     return score_article
+
+
+def configure_cloud(sandbox, key: str = "sk-test") -> None:
+    """Give the sandbox a key file, which is what turns the fallback on."""
+    (sandbox.state / "deepseek.key").write_text(key + "\n", encoding="utf-8")
+
+
+def fake_cloud(score_for=lambda title: 7.0, calls=None):
+    """A deterministic stand-in for DeepSeek, with the real client's contract."""
+
+    def score_article(article, *, model, timeout=None, api_key=None):
+        assert api_key == "sk-test", "the worker passed no key to the fallback"
+        if calls is not None:
+            calls.append(str(article.get("title") or ""))
+        return {
+            "score": score_for(str(article.get("title") or "")),
+            "raw": 0.33,
+            "label": "positive",
+            "confidence": "high",
+            "elapsed_ms": 12.0,
+            "cached_tokens": 0,
+            "reply": "positive|0.33|high",
+            "model": model,
+        }
+
+    return score_article
+
+
+def finished_payload(sandbox, name: str = "BAC.us.json") -> dict:
+    return json.loads((sandbox.data / name).read_text(encoding="utf-8"))
+
+
+def local_score(payload: dict) -> dict:
+    return next(entry for entry in payload["scores"] if entry.get("role") == "local")
 
 
 # ── the marker convention ────────────────────────────────────────────────────
@@ -562,6 +601,10 @@ def test_full_pass_finishes_every_marked_file(sandbox, monkeypatch):
         if payload["symbol"] == "ADBE":
             assert payload["local_sentiment_score"] is None
             assert payload["local_sentiment_status"] == "no view"
+            notes = " ".join(payload["notes"])
+            assert "No mean is recorded" in notes
+            assert "is the mean" not in notes
+            assert "read the whole file" not in notes
         else:
             assert payload["local_sentiment_score"] == 4.0
             assert payload["local_sentiment_status"] == "ok"
@@ -658,6 +701,347 @@ def test_a_llama_that_dies_mid_file_aborts_the_whole_pass(sandbox, monkeypatch):
     assert any("aborted" in line and "llama-server stopped answering" in line for line in lines), lines
     assert any("llama_unavailable" in line for line in lines), lines
     assert not any(" FAILED " in line for line in lines), lines
+
+
+def test_a_local_reading_never_calls_the_fallback(sandbox, monkeypatch):
+    """A working local server is always preferred, key or no key."""
+    configure_cloud(sandbox)
+    make_pending("BAC.json", sandbox.data)
+    monkeypatch.setattr(llama_client, "model_name", lambda timeout=None: "test-model")
+    monkeypatch.setattr(llama_client, "score_article", fake_model(score_for=lambda title: 6.0))
+
+    def refuse(*args, **kwargs):
+        raise AssertionError("the cloud was called while the local model was up")
+
+    monkeypatch.setattr(deepseek_client, "score_article", refuse)
+
+    assert sentiment_worker.run(directory=sandbox.data, force=True) == sentiment_worker.EXIT_OK
+    payload = finished_payload(sandbox)
+    entry = local_score(payload)
+    assert entry["basis"] == "llama_local"
+    assert entry["label"] == "Local — test-model"
+    assert entry["score"] == 6.0
+    assert "Cloud fallback" not in entry["reason"]
+    assert not any("fallback local down" in line for line in log_lines(sandbox))
+
+
+def test_a_down_local_server_hands_the_whole_file_to_the_cloud(sandbox, monkeypatch):
+    """No local model: the fallback reads the file and says so everywhere."""
+    configure_cloud(sandbox)
+    make_pending("BAC.json", sandbox.data)
+
+    def down(timeout=None):
+        raise llama_client.LlamaDown("connection refused")
+
+    monkeypatch.setattr(llama_client, "model_name", down)
+    monkeypatch.setattr(deepseek_client, "score_article", fake_cloud())
+
+    assert sentiment_worker.run(directory=sandbox.data, force=True) == sentiment_worker.EXIT_OK
+
+    payload = finished_payload(sandbox)
+    entry = local_score(payload)
+    assert entry["basis"] == "deepseek_cloud"
+    assert entry["label"] == "Local (cloud fallback) — deepseek-flash"
+    assert entry["score"] == 7.0
+    assert entry["reason"].startswith("Cloud fallback:")
+    assert "handed whole to deepseek-flash" in entry["reason"]
+    assert any("fallback reading" in note for note in payload["notes"])
+    assert any("was given the whole file" in note for note in payload["notes"])
+    assert payload["local_sentiment_score"] == 7.0
+
+    lines = log_lines(sandbox)
+    assert any("fallback local down" in line and "deepseek-flash" in line for line in lines), lines
+    assert any("engine=deepseek" in line for line in lines), lines
+    assert not any("llama_unavailable" in line for line in lines), lines
+
+
+def test_a_cloud_pass_with_no_articles_does_not_claim_a_reading(sandbox, monkeypatch):
+    """An empty file finished by the fallback has no reading to describe."""
+    configure_cloud(sandbox)
+    pending = make_pending("ADBE.json", sandbox.data)          # no articles at all
+
+    def down(timeout=None):
+        raise llama_client.LlamaDown("connection refused")
+
+    monkeypatch.setattr(llama_client, "model_name", down)
+
+    def refuse(*args, **kwargs):
+        raise AssertionError("the cloud was called for a file with nothing to read")
+
+    monkeypatch.setattr(deepseek_client, "score_article", refuse)
+
+    assert sentiment_worker.run(directory=sandbox.data, force=True) == sentiment_worker.EXIT_OK
+    assert not pending.exists()
+
+    payload = finished_payload(sandbox, "ADBE.us.json")
+    entry = local_score(payload)
+    assert entry["score"] is None
+    assert entry["status"] == "no view"
+    assert entry["label"] == "Local (cloud fallback) — deepseek-flash"
+    assert entry["basis"] == "deepseek_cloud"
+    assert entry["reason"].startswith("Cloud fallback:")
+    assert "nothing to read" in entry["reason"]
+    assert "handed whole to" not in entry["reason"]
+    assert "read whole by" not in entry["reason"]
+
+    notes = " ".join(payload["notes"])
+    assert "no reading was formed" in notes
+    assert "is the mean" not in notes
+    assert "read the whole file" not in notes
+    assert any(
+        "engine=deepseek" in line and "model=\"deepseek-flash\"" in line
+        for line in log_lines(sandbox)
+    )
+
+
+def test_a_cloud_pass_with_everything_trimmed_does_not_claim_a_reading(sandbox, monkeypatch):
+    """The other no-view path: articles exist, but none survives the trim."""
+    configure_cloud(sandbox)
+    pending = make_pending("BAC.json", sandbox.data)
+    payload = json.loads(pending.read_text(encoding="utf-8"))
+    payload["articles"] = [
+        article(
+            1,
+            "2020-01-01",
+            "Bank of America old news",
+            "Bank of America Corporation news from too long ago to score.",
+        )
+    ]
+    pending.write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+
+    def down(timeout=None):
+        raise llama_client.LlamaDown("connection refused")
+
+    monkeypatch.setattr(llama_client, "model_name", down)
+
+    def refuse(*args, **kwargs):
+        raise AssertionError("the cloud was called after every article was trimmed")
+
+    monkeypatch.setattr(deepseek_client, "score_article", refuse)
+
+    assert sentiment_worker.run(directory=sandbox.data, force=True) == sentiment_worker.EXIT_OK
+    assert not pending.exists()
+
+    finished = finished_payload(sandbox)
+    entry = local_score(finished)
+    assert entry["score"] is None
+    assert entry["status"] == "no view"
+    assert entry["label"] == "Local (cloud fallback) — deepseek-flash"
+    assert entry["basis"] == "deepseek_cloud"
+    assert entry["reason"].startswith("Cloud fallback:")
+    assert "Nothing survived the trim" in entry["reason"]
+    assert "handed whole to" not in entry["reason"]
+    assert "read whole by" not in entry["reason"]
+
+    notes = " ".join(finished["notes"])
+    assert "no reading was formed" in notes
+    assert "No mean is recorded" in notes
+    assert "is the mean" not in notes
+    assert "read the whole file" not in notes
+    assert any(
+        "engine=deepseek" in line and "model=\"deepseek-flash\"" in line
+        for line in log_lines(sandbox)
+    )
+
+
+def test_a_local_death_mid_file_rescores_every_article_in_the_cloud(sandbox, monkeypatch):
+    """A partial local file is discarded, not completed by another model."""
+    configure_cloud(sandbox)
+    pending = make_pending("BAC.json", sandbox.data)
+    expected = curation.score_targets(curation.trim(fixture("BAC.json"), today=TODAY))
+    assert len(expected) > 1, "the fixture must have more than one target"
+    answered = {"n": 0}
+
+    def dies_after_one(article, *, model, timeout=None):
+        answered["n"] += 1
+        if answered["n"] > 1:
+            raise llama_client.LlamaDown("connection reset")
+        return fake_model()(article, model=model)
+
+    cloud_calls: list[str] = []
+    monkeypatch.setattr(llama_client, "model_name", lambda timeout=None: "test-model")
+    monkeypatch.setattr(llama_client, "score_article", dies_after_one)
+    monkeypatch.setattr(deepseek_client, "score_article", fake_cloud(calls=cloud_calls))
+
+    assert sentiment_worker.run(directory=sandbox.data, force=True) == sentiment_worker.EXIT_OK
+    assert not pending.exists()
+    assert len(cloud_calls) == len(expected), "the cloud must read the whole file, not the remainder"
+    entry = local_score(finished_payload(sandbox))
+    assert entry["basis"] == "deepseek_cloud"
+    assert entry["score"] == 7.0
+    assert any(
+        "fallback" in line and "stopped answering" in line for line in log_lines(sandbox)
+    )
+
+
+def test_both_engines_down_keeps_the_files_queued(sandbox, monkeypatch):
+    """A cloud failure is a pass abort, not fifteen bad articles."""
+    configure_cloud(sandbox)
+    pending = make_pending("BAC.json", sandbox.data)
+    before = digest(pending)
+    monkeypatch.setattr(llama_client, "model_name", lambda timeout=None: "test-model")
+
+    def local_dies(article, *, model, timeout=None):
+        raise llama_client.LlamaDown("connection reset")
+
+    def cloud_dies(article, *, model, timeout=None, api_key=None):
+        raise deepseek_client.DeepSeekDown("HTTP 402: insufficient balance")
+
+    monkeypatch.setattr(llama_client, "score_article", local_dies)
+    monkeypatch.setattr(deepseek_client, "score_article", cloud_dies)
+
+    code = sentiment_worker.run(directory=sandbox.data, force=True)
+
+    assert code == sentiment_worker.EXIT_OK
+    assert digest(pending) == before
+    assert not list(sandbox.data.glob("*.Failed.json"))
+    lines = log_lines(sandbox)
+    assert any(
+        "BAC.us.new.json fallback" in line and "engine=deepseek-flash" in line
+        for line in lines
+    ), lines
+    assert any(
+        "aborted" in line and "DeepSeek stopped answering" in line for line in lines
+    ), lines
+    assert any("llama_unavailable" in line for line in lines), lines
+
+
+def test_the_fallback_switch_restores_local_only_behaviour(sandbox, monkeypatch):
+    configure_cloud(sandbox)
+    monkeypatch.setattr(config, "DEEPSEEK_FALLBACK_ENABLED", False)
+    pending = make_pending("BAC.json", sandbox.data)
+
+    def down(timeout=None):
+        raise llama_client.LlamaDown("connection refused")
+
+    monkeypatch.setattr(llama_client, "model_name", down)
+
+    def refuse(*args, **kwargs):
+        raise AssertionError("a disabled fallback was called")
+
+    monkeypatch.setattr(deepseek_client, "score_article", refuse)
+
+    assert sentiment_worker.run(directory=sandbox.data, force=True) == sentiment_worker.EXIT_OK
+    assert pending.exists()
+    lines = log_lines(sandbox)
+    assert any("llama_unavailable" in line for line in lines), lines
+    assert not any("fallback" in line for line in lines if "FAILED" not in line), lines
+
+
+def test_check_reports_the_fallback_without_calling_it(sandbox, monkeypatch, capsys):
+    configure_cloud(sandbox)
+    monkeypatch.setattr(sentiment_worker, "llama_is_up", lambda: (False, "connection refused"))
+
+    assert sentiment_worker.check(sandbox.data) == sentiment_worker.EXIT_OK
+    printed = capsys.readouterr().out
+    assert "deepseek  : ready, deepseek-flash at https://api.deepseek.com/chat/completions" in printed
+    assert "llama.cpp : DOWN" in printed
+
+
+class TestServiceFallbackGate:
+    """The service must keep making passes when only the fallback is available.
+
+    The worker itself prefers local and falls back correctly, but the service
+    used to refuse to call ``run()`` at all while llama-server was down - which
+    would have made the whole fallback unreachable in the installed service.
+    """
+
+    def supervisor(self, monkeypatch, *, local_up: bool, cloud_up: bool, cloud_detail="deepseek-flash at x"):
+        supervisor = service.Supervisor("test", 300)
+
+        def llama_up(worker):
+            return (True, "test-model") if local_up else (False, "connection refused")
+
+        def cloud(worker=None):
+            return (cloud_up, cloud_detail)
+
+        monkeypatch.setattr(supervisor, "_llama_up", llama_up)
+        monkeypatch.setattr(supervisor, "_cloud_up", lambda: cloud())
+        return supervisor
+
+    def test_local_is_the_first_choice_even_when_the_fallback_is_ready(self, monkeypatch):
+        supervisor = self.supervisor(monkeypatch, local_up=True, cloud_up=True)
+
+        assert supervisor._mode(object()) == ("local", "test-model", "")
+
+    def test_a_down_local_server_selects_the_configured_fallback(self, monkeypatch):
+        supervisor = self.supervisor(monkeypatch, local_up=False, cloud_up=True)
+
+        assert supervisor._mode(object()) == ("cloud", "connection refused", "deepseek-flash at x")
+
+    def test_both_down_selects_the_waiting_mode(self, monkeypatch):
+        supervisor = self.supervisor(
+            monkeypatch, local_up=False, cloud_up=False, cloud_detail="no key"
+        )
+
+        assert supervisor._mode(object()) == ("none", "connection refused", "no key")
+
+    def test_an_unreadable_fallback_config_is_not_a_crash(self, monkeypatch):
+        supervisor = service.Supervisor("test", 300)
+
+        def broken():
+            raise OSError("config on a disconnected drive")
+
+        monkeypatch.setattr(deepseek_client, "readiness", broken)
+        ready, detail = supervisor._cloud_up()
+
+        assert not ready
+        assert "OSError" in detail and "disconnected drive" in detail
+
+    def test_the_service_runs_a_pass_when_only_the_fallback_is_up(self, sandbox, monkeypatch):
+        configure_cloud(sandbox)
+        supervisor = service.Supervisor("test", 300)
+        calls: list[bool] = []
+
+        class FakeWorker:
+            def llama_is_up(self):
+                return False, "connection refused"
+
+            def run(self, should_stop=None):
+                calls.append(True)
+                supervisor.stop_event.set()          # one pass is enough
+                return 0
+
+        lines: list[str] = []
+        monkeypatch.setattr(supervisor, "_import_worker", lambda: FakeWorker())
+        monkeypatch.setattr(supervisor, "_pending_names", lambda: set())
+        monkeypatch.setattr(service, "log", lines.append)
+        monkeypatch.setattr(service.os, "chdir", lambda path: None)
+
+        supervisor.run()
+
+        assert calls == [True], "the fallback was configured but no pass ran"
+        assert any("using the DeepSeek fallback" in line for line in lines), lines
+
+    def test_the_service_waits_without_running_when_both_are_down(self, sandbox, monkeypatch):
+        supervisor = service.Supervisor("test", 300)
+        calls: list[bool] = []
+
+        class FakeWorker:
+            def llama_is_up(self):
+                return False, "connection refused"
+
+            def run(self, should_stop=None):          # pragma: no cover - must not run
+                calls.append(True)
+                return 0
+
+        def mode(worker):
+            supervisor.stop_event.set()
+            return "none", "connection refused", "no key"
+
+        lines: list[str] = []
+        monkeypatch.setattr(supervisor, "_import_worker", lambda: FakeWorker())
+        monkeypatch.setattr(supervisor, "_pending_names", lambda: set())
+        monkeypatch.setattr(supervisor, "_mode", mode)
+        monkeypatch.setattr(service, "log", lines.append)
+        monkeypatch.setattr(service.os, "chdir", lambda path: None)
+
+        supervisor.run()
+
+        assert calls == []
+        assert any("no DeepSeek fallback" in line for line in lines), lines
 
 
 def test_a_second_instance_stands_down(sandbox, monkeypatch):

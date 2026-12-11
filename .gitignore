@@ -11,3 +11,6 @@ tests/runs/
 __pycache__/
 .pytest_cache/
 *.pyc
+
+# Local `pytest --basetemp` output. The real fixtures live in tests/fixtures/.
+.pytest-tmp/

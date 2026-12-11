@@ -130,7 +130,7 @@
           },
           "basis": {
             "type": "string",
-            "description": "Where the reading came from: 'deepseek_search' / 'ibkr_news' for production, and 'llama_local' for a reading from the local llama.cpp server. Historical files curated before that server replaced Strata keep 'strata_local'."
+            "description": "Where the reading came from: 'deepseek_search' / 'ibkr_news' for production, 'llama_local' for a reading from the local llama.cpp server, and 'deepseek_cloud' for a fallback reading produced by DeepSeek's API while that server was not answering. Historical files curated before the llama.cpp server replaced Strata keep 'strata_local'."
           },
           "as_of": {
             "type": "string"

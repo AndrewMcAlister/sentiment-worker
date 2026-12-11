@@ -7,14 +7,16 @@ For each one this worker:
    clearly about the symbol (see :mod:`relevance`);
 2. scores the newest fifteen survivors, one request at a time, with the model
    ``llama-server`` reports as loaded at ``127.0.0.1:8080`` (see
-   :mod:`llama_client`);
+   :mod:`llama_client`) — or, when that server is down, with DeepSeek's cloud
+   API (:mod:`deepseek_client`), which reads the whole file so its mean never
+   mixes two models;
 3. writes the mean, a checkable reason and up to ten evidence lines into the
    file's ``scores[local]`` entry — leaving the production reading alone;
 4. validates the finished payload against ``schema.json`` and renames the
    marked file to its unmarked name (see :mod:`store`).
 
 It normally runs inside the ``SentimentWorker`` Windows service; the
-five-minute scheduled task is an alternative.  Two behaviours follow from
+five-minute scheduled task is an alternative.  Three behaviours follow from
 running unattended:
 
 * **A pass with nothing to do is one line.**  McTrader being down ends the pass
@@ -25,6 +27,11 @@ running unattended:
   renames its bytes to the ``Failed`` state (and records it in
   ``state/failures.json``), while a server-down abort leaves it marked for the
   next pass.  Renaming a ``Failed`` file back is the explicit retry.
+* **The local model is preferred, the cloud is only a stand-in.**  A cloud
+  reading records ``engine=deepseek`` in the log and ``basis=deepseek_cloud``
+  in the file, and says so in its reason.  With no key (or
+  ``SENTIMENT_DEEPSEEK_FALLBACK=0``) a down llama-server behaves exactly as
+  before: the files queue until it returns.
 
 Run it by hand:
 
@@ -50,6 +57,7 @@ from typing import Callable, List, Optional, Sequence, Tuple
 
 import config
 import curation
+import deepseek_client
 import llama_client
 import store
 import validate
@@ -102,6 +110,51 @@ class Outcome:
     error: str = ""
     dry_run: bool = False
     seconds: float = 0.0
+    engine: str = "llama"
+    model: str = ""
+
+
+@dataclass(frozen=True)
+class Engine:
+    """The model that reads one file, and the provenance it writes.
+
+    One engine is chosen for the whole file.  A local failure mid-file rescores
+    every article on the fallback rather than mixing two models in one mean.
+    """
+
+    kind: str          # "llama" or "deepseek"
+    model: str
+    basis: str         # value written to scores[local].basis
+    score: Callable[[dict], dict]
+
+
+def _local_engine(model: str) -> Engine:
+    return Engine(
+        kind="llama",
+        model=model,
+        basis="llama_local",
+        # Looked up at call time so tests and a future client swap can patch
+        # `llama_client.score_article` without rebuilding the engine.
+        score=lambda article: llama_client.score_article(article, model=model),
+    )
+
+
+def _cloud_engine() -> Optional[Engine]:
+    """The DeepSeek fallback, or ``None`` when it is not configured."""
+    if not config.DEEPSEEK_FALLBACK_ENABLED:
+        return None
+    key = deepseek_client.api_key()
+    if not key or not config.DEEPSEEK_MODEL:
+        return None
+    model = config.DEEPSEEK_MODEL
+    return Engine(
+        kind="deepseek",
+        model=model,
+        basis="deepseek_cloud",
+        score=lambda article: deepseek_client.score_article(
+            article, model=model, api_key=key
+        ),
+    )
 
 
 class FileFailed(RuntimeError):
@@ -138,7 +191,8 @@ def _log_outcome(outcome: Outcome, *, log_dir: Optional[Path] = None) -> str:
             f"{store.iso(store.now_utc())} {outcome.symbol or outcome.name} FAILED "
             f"kept={outcome.kept} dropped={outcome.dropped} "
             f"scored={outcome.scored} targets={outcome.targets} "
-            f"secs={outcome.seconds:.1f} error={json.dumps(outcome.error)}"
+            f"secs={outcome.seconds:.1f} engine={outcome.engine} "
+            f"model={json.dumps(outcome.model)} error={json.dumps(outcome.error)}"
         )
     else:
         score = "null" if outcome.score is None else f"{outcome.score:.1f}"
@@ -146,7 +200,8 @@ def _log_outcome(outcome: Outcome, *, log_dir: Optional[Path] = None) -> str:
             f"{store.iso(store.now_utc())} {outcome.symbol or outcome.name} "
             f"score={score} status={outcome.status} kept={outcome.kept} "
             f"dropped={outcome.dropped} scored={outcome.scored} "
-            f"targets={outcome.targets} secs={outcome.seconds:.1f}"
+            f"targets={outcome.targets} secs={outcome.seconds:.1f} "
+            f"engine={outcome.engine} model={json.dumps(outcome.model)}"
         )
         if outcome.dry_run:
             line += " dry_run=true"
@@ -157,7 +212,8 @@ def _log_outcome(outcome: Outcome, *, log_dir: Optional[Path] = None) -> str:
 def process_file(
     path: Path,
     *,
-    model: str,
+    model: Optional[str] = None,
+    engine: Optional[Engine] = None,
     now: datetime,
     dry_run: bool = False,
     verbose: bool = False,
@@ -166,12 +222,20 @@ def process_file(
 ) -> Outcome:
     """Trim, score and commit one marked file.
 
-    Raises :class:`llama_client.LlamaDown` when the server itself stops
-    answering — the caller abandons the run rather than paying the same timeout
-    per file.
-    Every other failure comes back as an ``Outcome`` with ``ok=False`` and the
-    marked file untouched.
+    *engine* is the model chosen for the pass.  Callers that only know a local
+    model name can pass *model* instead and get the local engine, which keeps
+    the direct-call tests and any future caller simple.
+
+    A local server that stops answering mid-file is retried once as a whole
+    file on the DeepSeek fallback, when one is configured.  If the fallback is
+    missing or also down, :class:`llama_client.LlamaDown` is raised: the caller
+    abandons the run and leaves the file marked.  Every other failure comes back
+    as an ``Outcome`` with ``ok=False`` and the marked file untouched.
     """
+    if engine is None:
+        if not model:
+            raise ValueError("process_file needs a model name or an engine")
+        engine = _local_engine(model)
     started = time.monotonic()
     stop_seen_at = None      # monotonic, set the first time a stop is noticed
     name = Path(path).name
@@ -179,7 +243,14 @@ def process_file(
     # comparing "BAC" against "BAC.us" is what the guard rightly refused.
     stem = config.symbol_of(name) if config.is_pending(name) else Path(path).stem
     finished = Path(path).with_name(config.finished_name(name))
-    outcome = Outcome(name=name, symbol=stem, ok=False, dry_run=dry_run)
+    outcome = Outcome(
+        name=name,
+        symbol=stem,
+        ok=False,
+        dry_run=dry_run,
+        engine=engine.kind,
+        model=engine.model,
+    )
 
     try:
         # Taken before the read: an append that lands while this file is being
@@ -217,32 +288,69 @@ def process_file(
         targets = curation.score_targets(trimmed)
         outcome.targets = len(targets)
 
-        verdicts = {}
-        failures: List[Tuple[str, str]] = []
-        for position, article in enumerate(targets, 1):
-            # Between articles, not between files: the file keeps going for up to
-            # STOP_GRACE_S after a stop is noticed, so a file that is nearly done is
-            # written rather than thrown away. Past the grace it is abandoned whole.
-            if should_stop is not None and should_stop():
-                if stop_seen_at is None:
-                    stop_seen_at = time.monotonic()
-                if time.monotonic() - stop_seen_at >= config.STOP_GRACE_S:
-                    raise FileStopped(name)
-            try:
-                verdict = llama_client.score_article(article, model=model)
-            except llama_client.LlamaDown:
-                raise
-            except llama_client.LlamaError as exc:
-                failures.append((str(article.get("title") or "")[:120], str(exc)))
+        def score_articles(
+            current: Engine,
+        ) -> Tuple[Dict[int, dict], List[Tuple[str, str]]]:
+            """Read every target with one engine, keeping the stop clock."""
+            nonlocal stop_seen_at
+            found: Dict[int, dict] = {}
+            problems: List[Tuple[str, str]] = []
+            for position, article in enumerate(targets, 1):
+                # Between articles, not between files: the file keeps going for up to
+                # STOP_GRACE_S after a stop is noticed, so a file that is nearly done is
+                # written rather than thrown away. Past the grace it is abandoned whole.
+                if should_stop is not None and should_stop():
+                    if stop_seen_at is None:
+                        stop_seen_at = time.monotonic()
+                    if time.monotonic() - stop_seen_at >= config.STOP_GRACE_S:
+                        raise FileStopped(name)
+                try:
+                    verdict = current.score(article)
+                except llama_client.LlamaDown:
+                    raise
+                except llama_client.LlamaError as exc:
+                    problems.append((str(article.get("title") or "")[:120], str(exc)))
+                    if verbose and sys.stderr is not None:
+                        print(
+                            f"  [{position}/{len(targets)}] FAILED {exc}",
+                            file=sys.stderr,
+                        )
+                    continue
+                found[int(article.get("index") or 0)] = verdict
                 if verbose and sys.stderr is not None:
-                    print(f"  [{position}/{len(targets)}] FAILED {exc}", file=sys.stderr)
-                continue
-            verdicts[int(article.get("index") or 0)] = verdict
-            if verbose and sys.stderr is not None:
-                print(
-                    f"  [{position}/{len(targets)}] {llama_client.describe(article, verdict)}",
-                    file=sys.stderr,
-                )
+                    print(
+                        f"  [{position}/{len(targets)}] "
+                        f"{llama_client.describe(article, verdict)}",
+                        file=sys.stderr,
+                    )
+            return found, problems
+
+        try:
+            verdicts, failures = score_articles(engine)
+        except llama_client.LlamaDown as local_down:
+            # The local server answered the probe but not the article.  Read the
+            # whole file again on the fallback: the partial local verdicts are
+            # discarded so one mean never mixes two models.  A stop still stops.
+            fallback = _cloud_engine() if engine.kind == "llama" else None
+            if fallback is None:
+                raise
+            fallback_line = (
+                f"{store.iso(store.now_utc())} {name} fallback "
+                f"engine={fallback.model} basis={fallback.basis} "
+                f"reason={json.dumps(f'llama-server stopped answering: {local_down}')}"
+            )
+            print(f"  {fallback_line}", flush=True)
+            store.append_log(fallback_line, log_dir=log_dir)
+            engine = fallback
+            outcome.engine = engine.kind
+            outcome.model = engine.model
+            try:
+                verdicts, failures = score_articles(engine)
+            except llama_client.LlamaDown as cloud_down:
+                raise llama_client.LlamaDown(
+                    f"local model failed ({local_down}); the DeepSeek fallback "
+                    f"also failed ({cloud_down})"
+                ) from None
 
         if targets:
             required = max(1, math.ceil(len(targets) * config.MIN_SCORED_FRACTION))
@@ -262,15 +370,24 @@ def process_file(
         ]
         if score is None:
             reason = curation.no_view_reason(symbol=symbol, company=company, trim=trimmed)
+            if engine.kind == "deepseek":
+                reason = (
+                    curation.cloud_first_line(engine.model, handed=False)
+                    + " "
+                    + reason
+                )
             evidence: Tuple[str, ...] = ()
         else:
             reason = curation.reason_text(
                 symbol=symbol,
                 company=company,
-                model=model,
+                model=engine.model,
                 scored=scored_pairs,
                 failures=failures,
                 kept=len(trimmed.kept),
+                first_line=curation.cloud_first_line(engine.model)
+                if engine.kind == "deepseek"
+                else "",
             )
             evidence = curation.evidence_lines(
                 scored_pairs, symbol=symbol, company=company
@@ -280,12 +397,13 @@ def process_file(
         reading = curation.Reading(
             score=score,
             status=status,
-            model=model,
+            model=engine.model,
             reason=reason,
             evidence=evidence,
             as_of=now.date().isoformat(),
             attempts=len(targets),
             failures=tuple(failures),
+            basis=engine.basis,
         )
         updated = curation.apply_reading(
             payload,
@@ -494,11 +612,22 @@ def _run_locked(
     should_stop: Optional[Callable[[], bool]] = None,
 ) -> int:
     up, detail = llama_is_up()
-    if not up:
+    ready, _cloud_detail = deepseek_client.readiness()
+    fallback = _cloud_engine() if ready else None
+    if up:
+        engine = _local_engine(detail)
+    elif fallback is not None:
+        engine = fallback
+        line = (
+            f"{store.iso(store.now_utc())} fallback local down engine={engine.model} "
+            f"basis={engine.basis} reason={json.dumps(f'llama-server is not answering: {detail}')}"
+        )
+        print(f"  {line}", flush=True)
+        store.append_log(line, log_dir=log_dir)
+    else:
         _note_llama_down(len(candidates), detail, log_dir=log_dir)
         return EXIT_OK
 
-    model = detail
     failures = store.load_failures()
     exit_code = EXIT_OK
 
@@ -522,7 +651,7 @@ def _run_locked(
         try:
             outcome = process_file(
                 path,
-                model=model,
+                engine=engine,
                 now=now,
                 dry_run=dry_run,
                 verbose=verbose,
@@ -536,8 +665,14 @@ def _run_locked(
             )
             break
         except llama_client.LlamaDown as exc:
+            if "DeepSeek fallback also failed" in str(exc):
+                source = "llama-server and DeepSeek"
+            elif engine.kind == "llama":
+                source = "llama-server"
+            else:
+                source = "DeepSeek"
             store.append_log(
-                f"{store.iso(store.now_utc())} aborted reason={json.dumps(f'llama-server stopped answering: {exc}')} "
+                f"{store.iso(store.now_utc())} aborted reason={json.dumps(f'{source} stopped answering: {exc}')} "
                 f"remaining={len(candidates)}",
                 log_dir=log_dir,
             )
@@ -578,6 +713,7 @@ def check(directory: Optional[Path] = None) -> int:
     directory = Path(directory or config.SENTIMENT_DIR)
     api = mctrader_is_up()
     up, detail = llama_is_up()
+    cloud_up, cloud_detail = deepseek_client.readiness()
     try:
         marked = store.discover(directory)
         listing = f"{len(marked)} marked file(s) in {directory}"
@@ -592,10 +728,11 @@ def check(directory: Optional[Path] = None) -> int:
             lock_state = "file present, unreadable"
     print(f"mcTrader  : {'up' if api else 'DOWN'} ({config.MCTRADER_OPENAPI})")
     print(f"llama.cpp : {'up, model ' + detail if up else 'DOWN: ' + detail}")
+    print(f"deepseek  : {'ready, ' + cloud_detail if cloud_up else 'off: ' + cloud_detail}")
     print(f"pending   : {listing}")
     print(f"lock      : {lock_state}")
     print(f"marker    : <symbol>.<cc>{config.PENDING_SUFFIX} (config.PENDING_SUFFIX)")
-    return EXIT_OK if api and up else EXIT_FAILED
+    return EXIT_OK if api and (up or cloud_up) else EXIT_FAILED
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:

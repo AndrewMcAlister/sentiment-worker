@@ -71,6 +71,18 @@ SCHEMA_PATH = WORKER_ROOT / "schema.json"
 LOCK_PATH = STATE_DIR / "worker.lock"
 FAILURES_PATH = STATE_DIR / "failures.json"
 
+#: Where the cloud fallback looks for its key when DEEPSEEK_API_KEY is unset.
+#: The first non-empty line is the key.  `state\` is already git-ignored; restrict
+#: the file to SYSTEM and the administrators who maintain the service:
+#:
+#:   icacls state\deepseek.key /inheritance:r /grant:r "SYSTEM:(R)" "Administrators:(F)"
+#:
+#: Override the location with SENTIMENT_DEEPSEEK_KEY_FILE for a machine-wide
+#: secret store outside this folder.
+DEEPSEEK_KEY_FILE = Path(
+    os.environ.get("SENTIMENT_DEEPSEEK_KEY_FILE", str(STATE_DIR / "deepseek.key"))
+)
+
 # ── the services this worker talks to ────────────────────────────────────────
 
 #: McTrader's API.  `/openapi.json` is the liveness check because FastAPI serves
@@ -92,6 +104,42 @@ LLAMA_MODELS_TIMEOUT_SECONDS = 5.0
 #: `SENTIMENT_LLAMA_MODEL` only to name the preset a request should autoload
 #: when the router has nothing loaded; a request cannot be sent without a name.
 LLAMA_MODEL = os.environ.get("SENTIMENT_LLAMA_MODEL", "").strip()
+
+# ── the cloud fallback ───────────────────────────────────────────────────────
+#
+# The local server is always tried first.  Only when it is unreachable (or dies
+# mid-file) does the worker send the whole file to DeepSeek's OpenAI-compatible
+# API.  A missing key, or `SENTIMENT_DEEPSEEK_FALLBACK=0`, restores the old
+# local-only behaviour exactly: the files queue until llama-server returns.
+#
+# The model id is the one on DeepSeek's Models & Pricing page (checked
+# 2026-12-11), where `deepseek-flash` is served by DeepSeek-V4.1-Flash-1017.
+# Thinking is disabled per request in `deepseek_client.score()`: a reasoning
+# model spends the token budget before it writes `content`, just as it did
+# locally.
+DEEPSEEK_BASE_URL = os.environ.get(
+    "SENTIMENT_DEEPSEEK_BASE_URL", "https://api.deepseek.com"
+).rstrip("/")
+DEEPSEEK_CHAT_URL = DEEPSEEK_BASE_URL + "/chat/completions"
+DEEPSEEK_MODEL = os.environ.get("SENTIMENT_DEEPSEEK_MODEL", "deepseek-flash").strip()
+DEEPSEEK_FALLBACK_ENABLED = os.environ.get(
+    "SENTIMENT_DEEPSEEK_FALLBACK", "1"
+).strip().lower() not in {"0", "false", "no", "off", "disabled"}
+
+#: A cloud request is a few seconds, not the local model's tens.  Thirty seconds
+#: still ends a hung connection while leaving room for DeepSeek's own queue.
+#: There is no retry: a timeout aborts the pass and leaves the file marked, and
+#: the next tick tries local again before falling back.
+DEEPSEEK_TIMEOUT_SECONDS = 30.0
+
+#: The reply is `LABEL|SCORE|CONFIDENCE` (nine tokens locally).  Thirty-two
+#: leaves room for a cloud tokenizer without letting a runaway generation bill.
+DEEPSEEK_MAX_TOKENS = 32
+
+#: Standard DeepSeek key variable, read once when the service starts.  A service
+#: running as LocalSystem cannot see the interactive user's Credential Manager,
+#: so the alternative is a file readable by SYSTEM (see DEEPSEEK_KEY_FILE).
+DEEPSEEK_API_KEY = os.environ.get("DEEPSEEK_API_KEY", "").strip()
 
 # ── the curation rules ───────────────────────────────────────────────────────
 
